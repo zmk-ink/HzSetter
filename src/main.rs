@@ -82,8 +82,8 @@ fn main() {
                     unsafe { PostQuitMessage(0) };
                 }
                 id => {
-                    if let Some((device, hz)) = parse_rate_id(id) {
-                        if let Err(err) = display::set_refresh_rate(&device, hz) {
+                    if let Some((device, width, height, hz)) = parse_rate_id(id) {
+                        if let Err(err) = display::set_mode(&device, width, height, hz) {
                             show_message(&err, MB_OK | MB_ICONERROR);
                         }
                         fingerprint.clear();
@@ -181,7 +181,7 @@ fn append_rates(menu: &impl AppendMenu, display: &Display, show_current: bool) {
         menu.push(&PredefinedMenuItem::separator());
     }
 
-    if display.rates.is_empty() {
+    if display.rates.is_empty() && display.alt.is_empty() {
         let empty = MenuItem::with_id(
             format!("empty-{}", display.device_name),
             "没有可选刷新率",
@@ -189,18 +189,42 @@ fn append_rates(menu: &impl AppendMenu, display: &Display, show_current: bool) {
             None,
         );
         menu.push(&empty);
-    } else {
-        for hz in &display.rates {
-            let item = CheckMenuItem::with_id(
-                format!("hz|{}|{hz}", display.device_name),
-                format!("{hz} Hz"),
-                true,
-                *hz == display.current_hz,
-                None,
-            );
-            menu.push(&item);
+        return;
+    }
+
+    for hz in &display.rates {
+        menu.push(&rate_item(
+            display,
+            display.width,
+            display.height,
+            *hz,
+            format!("{hz} Hz"),
+        ));
+    }
+    if !display.alt.is_empty() {
+        if !display.rates.is_empty() {
+            menu.push(&PredefinedMenuItem::separator());
+        }
+        for mode in &display.alt {
+            menu.push(&rate_item(
+                display,
+                mode.width,
+                mode.height,
+                mode.hz,
+                format!("{} Hz · {}×{}", mode.hz, mode.width, mode.height),
+            ));
         }
     }
+}
+
+fn rate_item(display: &Display, width: u32, height: u32, hz: u32, label: String) -> CheckMenuItem {
+    CheckMenuItem::with_id(
+        format!("hz|{}|{width}|{height}|{hz}", display.device_name),
+        label,
+        true,
+        width == display.width && height == display.height && hz == display.current_hz,
+        None,
+    )
 }
 
 fn current_text(display: &Display) -> String {
@@ -266,19 +290,30 @@ fn fingerprint_of(displays: &[Display]) -> String {
             text.push_str(&hz.to_string());
             text.push(',');
         }
+        text.push('|');
+        for mode in &display.alt {
+            text.push_str(&mode.width.to_string());
+            text.push('x');
+            text.push_str(&mode.height.to_string());
+            text.push('@');
+            text.push_str(&mode.hz.to_string());
+            text.push(',');
+        }
         text.push(';');
     }
     text
 }
 
-fn parse_rate_id(id: &str) -> Option<(String, u32)> {
-    let rest = id.strip_prefix("hz|")?;
-    let (device, hz) = rest.rsplit_once('|')?;
-    let hz = hz.parse().ok()?;
-    if device.is_empty() {
+fn parse_rate_id(id: &str) -> Option<(String, u32, u32, u32)> {
+    let mut parts = id.strip_prefix("hz|")?.rsplitn(4, '|');
+    let hz = parts.next()?.parse().ok()?;
+    let height = parts.next()?.parse().ok()?;
+    let width = parts.next()?.parse().ok()?;
+    let device = parts.next()?;
+    if device.is_empty() || width == 0 || height == 0 || hz < 20 {
         return None;
     }
-    Some((device.to_string(), hz))
+    Some((device.to_string(), width, height, hz))
 }
 
 fn escape_mnemonic(text: &str) -> String {

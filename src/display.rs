@@ -6,8 +6,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     DISP_CHANGE_NOTUPDATED, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
     DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MIRRORING_DRIVER,
     DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
-    DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
-    EnumDisplayDevicesW, EnumDisplaySettingsExW,
+    DM_DISPLAYORIENTATION, DM_INTERLACED, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
+    ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsExW,
 };
 
 #[derive(Clone, Debug)]
@@ -19,6 +19,23 @@ pub struct Display {
     pub height: u32,
     pub current_hz: u32,
     pub rates: Vec<u32>,
+    /// 当前分辨率之外的模式。先放其他分辨率上的 50 Hz，再放最高分辨率的刷新率。
+    pub alt: Vec<ModeOption>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeOption {
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawMode {
+    width: u32,
+    height: u32,
+    bits: u32,
+    hz: u32,
 }
 
 pub fn enumerate() -> Result<Vec<Display>, String> {
@@ -58,29 +75,20 @@ pub fn enumerate() -> Result<Vec<Display>, String> {
             continue;
         }
 
-        let mut rates = BTreeSet::new();
-        let mut mode_index = 0u32;
-        loop {
-            let mut mode = blank_devmode();
-            if unsafe { EnumDisplaySettingsExW(device.as_ptr(), mode_index, &mut mode, 0) } == 0 {
-                break;
-            }
-            mode_index += 1;
-            if mode.dmPelsWidth == current.dmPelsWidth
-                && mode.dmPelsHeight == current.dmPelsHeight
-                && mode.dmBitsPerPel == current.dmBitsPerPel
-                && mode.dmDisplayFrequency >= 20
-            {
-                rates.insert(mode.dmDisplayFrequency);
-            }
-            if mode_index > 2000 {
-                break;
-            }
-        }
-
-        if current.dmDisplayFrequency >= 20 {
-            rates.insert(current.dmDisplayFrequency);
-        }
+        let modes = list_modes(&device);
+        let current_mode = RawMode {
+            width: current.dmPelsWidth,
+            height: current.dmPelsHeight,
+            bits: current.dmBitsPerPel,
+            hz: current.dmDisplayFrequency,
+        };
+        let mut rates = rates_at(
+            &modes,
+            current_mode.width,
+            current_mode.height,
+            current_mode.bits,
+        );
+        insert_rate(&mut rates, current_mode.hz);
 
         displays.push(Display {
             monitor_name: monitor_name(&device),
@@ -89,7 +97,8 @@ pub fn enumerate() -> Result<Vec<Display>, String> {
             width: current.dmPelsWidth,
             height: current.dmPelsHeight,
             current_hz: current.dmDisplayFrequency,
-            rates: rates.into_iter().collect(),
+            rates,
+            alt: alternate_modes(&modes, &current_mode),
         });
     }
 
@@ -108,16 +117,26 @@ pub fn enumerate() -> Result<Vec<Display>, String> {
     Ok(displays)
 }
 
-pub fn set_refresh_rate(device_name: &str, hz: u32) -> Result<(), String> {
-    let prepared = prepare_mode(device_name, hz)?;
-    if prepared.current_hz == hz {
+pub fn set_mode(device_name: &str, width: u32, height: u32, hz: u32) -> Result<(), String> {
+    let prepared = prepare_mode(device_name, width, height, hz)?;
+    if prepared.current_width == width
+        && prepared.current_height == height
+        && prepared.current_hz == hz
+    {
         return Ok(());
     }
 
+    let label = mode_label(
+        prepared.current_width,
+        prepared.current_height,
+        width,
+        height,
+        hz,
+    );
     let test = change_mode(&prepared, CDS_TEST);
     if test != DISP_CHANGE_SUCCESSFUL {
         return Err(format!(
-            "无法切换到 {hz} Hz（{}）。",
+            "无法切换到 {label}（{}）。",
             disp_change_text(test)
         ));
     }
@@ -132,7 +151,7 @@ pub fn set_refresh_rate(device_name: &str, hz: u32) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "设置 {hz} Hz 失败（{}）。",
+            "设置 {label} 失败（{}）。",
             disp_change_text(dynamic)
         ))
     }
@@ -141,12 +160,19 @@ pub fn set_refresh_rate(device_name: &str, hz: u32) -> Result<(), String> {
 struct PreparedMode {
     device: Vec<u16>,
     mode: DEVMODEW,
+    current_width: u32,
+    current_height: u32,
     current_hz: u32,
 }
 
-fn prepare_mode(device_name: &str, hz: u32) -> Result<PreparedMode, String> {
-    if hz < 20 {
-        return Err("刷新率无效。".into());
+fn prepare_mode(
+    device_name: &str,
+    width: u32,
+    height: u32,
+    hz: u32,
+) -> Result<PreparedMode, String> {
+    if hz < 20 || width == 0 || height == 0 {
+        return Err("显示模式无效。".into());
     }
 
     let device = to_wide(device_name);
@@ -157,11 +183,15 @@ fn prepare_mode(device_name: &str, hz: u32) -> Result<PreparedMode, String> {
         return Err("无法读取当前显示模式。".into());
     }
 
-    let mut mode = find_mode(&device, &current, hz).unwrap_or_else(|| {
-        let mut fallback = current;
-        fallback.dmDisplayFrequency = hz;
-        fallback
-    });
+    let mut mode = match find_mode(&device, width, height, current.dmBitsPerPel, hz) {
+        Some(mode) => mode,
+        None if width == current.dmPelsWidth && height == current.dmPelsHeight => {
+            let mut fallback = current;
+            fallback.dmDisplayFrequency = hz;
+            fallback
+        }
+        None => return Err(format!("没有 {width}×{height} · {hz} Hz 这个模式。")),
+    };
     mode.Anonymous1 = current.Anonymous1;
     mode.dmFields |= DM_POSITION
         | DM_DISPLAYORIENTATION
@@ -169,10 +199,14 @@ fn prepare_mode(device_name: &str, hz: u32) -> Result<PreparedMode, String> {
         | DM_PELSWIDTH
         | DM_PELSHEIGHT
         | DM_DISPLAYFREQUENCY;
+    mode.dmPelsWidth = width;
+    mode.dmPelsHeight = height;
     mode.dmDisplayFrequency = hz;
     Ok(PreparedMode {
         device,
         mode,
+        current_width: current.dmPelsWidth,
+        current_height: current.dmPelsHeight,
         current_hz: current.dmDisplayFrequency,
     })
 }
@@ -189,7 +223,7 @@ fn change_mode(prepared: &PreparedMode, flags: u32) -> i32 {
     }
 }
 
-fn find_mode(device: &[u16], current: &DEVMODEW, hz: u32) -> Option<DEVMODEW> {
+fn find_mode(device: &[u16], width: u32, height: u32, bits: u32, hz: u32) -> Option<DEVMODEW> {
     let mut fallback = None;
     let mut mode_index = 0u32;
     loop {
@@ -198,11 +232,12 @@ fn find_mode(device: &[u16], current: &DEVMODEW, hz: u32) -> Option<DEVMODEW> {
             break;
         }
         mode_index += 1;
-        if mode.dmPelsWidth == current.dmPelsWidth
-            && mode.dmPelsHeight == current.dmPelsHeight
+        if !is_interlaced(&mode)
+            && mode.dmPelsWidth == width
+            && mode.dmPelsHeight == height
             && mode.dmDisplayFrequency == hz
         {
-            if mode.dmBitsPerPel == current.dmBitsPerPel {
+            if mode.dmBitsPerPel == bits {
                 return Some(mode);
             }
             if fallback.is_none() || mode.dmBitsPerPel >= 32 {
@@ -214,6 +249,134 @@ fn find_mode(device: &[u16], current: &DEVMODEW, hz: u32) -> Option<DEVMODEW> {
         }
     }
     fallback
+}
+
+fn list_modes(device: &[u16]) -> Vec<RawMode> {
+    let mut modes = Vec::new();
+    let mut mode_index = 0u32;
+    loop {
+        let mut mode = blank_devmode();
+        if unsafe { EnumDisplaySettingsExW(device.as_ptr(), mode_index, &mut mode, 0) } == 0 {
+            break;
+        }
+        mode_index += 1;
+        if !is_interlaced(&mode)
+            && mode.dmPelsWidth > 0
+            && mode.dmPelsHeight > 0
+            && mode.dmDisplayFrequency >= 20
+        {
+            modes.push(RawMode {
+                width: mode.dmPelsWidth,
+                height: mode.dmPelsHeight,
+                bits: mode.dmBitsPerPel,
+                hz: mode.dmDisplayFrequency,
+            });
+        }
+        if mode_index > 2000 {
+            break;
+        }
+    }
+    modes
+}
+
+fn rates_at(modes: &[RawMode], width: u32, height: u32, bits: u32) -> Vec<u32> {
+    let mut rates = BTreeSet::new();
+    for mode in modes {
+        if mode.width == width && mode.height == height && mode.bits == bits && mode.hz >= 20 {
+            rates.insert(mode.hz);
+        }
+    }
+    rates.into_iter().collect()
+}
+
+fn insert_rate(rates: &mut Vec<u32>, hz: u32) {
+    if hz >= 20 && !rates.contains(&hz) {
+        rates.push(hz);
+        rates.sort_unstable();
+    }
+}
+
+// 50 Hz 可能只存在于更低的分辨率。这种情况允许一并改分辨率。
+// 当前不是最高分辨率时，把最高分辨率的刷新率也列出来，方便切回去。
+fn alternate_modes(modes: &[RawMode], current: &RawMode) -> Vec<ModeOption> {
+    let mut alt = Vec::new();
+    let current_rates = rates_at(modes, current.width, current.height, current.bits);
+    let home = home_size(modes, current.bits);
+
+    if !current_rates.contains(&50) {
+        if let Some((width, height)) = best_size_for_hz(modes, 50, current.bits) {
+            let listed_with_home =
+                home == Some((width, height)) && home != Some((current.width, current.height));
+            if !listed_with_home {
+                alt.push(ModeOption {
+                    width,
+                    height,
+                    hz: 50,
+                });
+            }
+        }
+    }
+
+    if let Some((width, height)) = home {
+        if width != current.width || height != current.height {
+            for hz in rates_at(modes, width, height, current.bits) {
+                if alt
+                    .iter()
+                    .any(|mode| mode.width == width && mode.height == height && mode.hz == hz)
+                {
+                    continue;
+                }
+                alt.push(ModeOption { width, height, hz });
+            }
+        }
+    }
+    alt
+}
+
+fn home_size(modes: &[RawMode], bits: u32) -> Option<(u32, u32)> {
+    modes
+        .iter()
+        .filter(|mode| mode.bits == bits && mode.hz >= 20 && mode.width > 0 && mode.height > 0)
+        .max_by_key(|mode| (mode.width as u64 * mode.height as u64, mode.width))
+        .map(|mode| (mode.width, mode.height))
+}
+
+fn best_size_for_hz(modes: &[RawMode], hz: u32, bits: u32) -> Option<(u32, u32)> {
+    modes
+        .iter()
+        .filter(|mode| mode.hz == hz && mode.width > 0 && mode.height > 0)
+        .max_by_key(|mode| {
+            let bits_rank = if mode.bits == bits {
+                2u8
+            } else if mode.bits >= 32 {
+                1
+            } else {
+                0
+            };
+            (
+                bits_rank,
+                mode.bits,
+                mode.width as u64 * mode.height as u64,
+                mode.width,
+            )
+        })
+        .map(|mode| (mode.width, mode.height))
+}
+
+fn is_interlaced(mode: &DEVMODEW) -> bool {
+    display_flags(mode) & DM_INTERLACED != 0
+}
+
+fn display_flags(mode: &DEVMODEW) -> u32 {
+    unsafe { mode.Anonymous2.dmDisplayFlags }
+}
+
+fn mode_label(current_width: u32, current_height: u32, width: u32, height: u32, hz: u32) -> String {
+    if width == current_width && height == current_height {
+        format!("{hz} Hz")
+    } else {
+        format!("{width}×{height} · {hz} Hz")
+    }
 }
 
 fn monitor_name(adapter: &[u16]) -> String {
@@ -274,20 +437,109 @@ fn to_wide(text: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::enumerate;
+    use super::{ModeOption, RawMode, alternate_modes, enumerate};
+
+    fn raw(width: u32, height: u32, bits: u32, hz: u32) -> RawMode {
+        RawMode {
+            width,
+            height,
+            bits,
+            hz,
+        }
+    }
+
+    fn option(width: u32, height: u32, hz: u32) -> ModeOption {
+        ModeOption { width, height, hz }
+    }
+
+    #[test]
+    fn fifty_hz_can_change_resolution_and_home_rates_stay_reachable() {
+        let modes = vec![
+            raw(2560, 1080, 32, 59),
+            raw(2560, 1080, 32, 60),
+            raw(2560, 1080, 32, 75),
+            raw(1920, 1080, 32, 50),
+            raw(1920, 1080, 32, 60),
+            raw(1920, 1080, 32, 75),
+            raw(1280, 720, 32, 50),
+            raw(1280, 720, 32, 60),
+        ];
+
+        assert_eq!(
+            alternate_modes(&modes, &raw(2560, 1080, 32, 60)),
+            vec![option(1920, 1080, 50)]
+        );
+        assert_eq!(
+            alternate_modes(&modes, &raw(1920, 1080, 32, 50)),
+            vec![
+                option(2560, 1080, 59),
+                option(2560, 1080, 60),
+                option(2560, 1080, 75),
+            ]
+        );
+        assert_eq!(
+            alternate_modes(&modes, &raw(1680, 1050, 32, 60)),
+            vec![
+                option(1920, 1080, 50),
+                option(2560, 1080, 59),
+                option(2560, 1080, 60),
+                option(2560, 1080, 75),
+            ]
+        );
+        assert_eq!(
+            alternate_modes(&modes, &raw(1280, 720, 32, 60)),
+            vec![
+                option(2560, 1080, 59),
+                option(2560, 1080, 60),
+                option(2560, 1080, 75),
+            ]
+        );
+    }
+
+    #[test]
+    fn fifty_hz_on_the_home_resolution_is_not_listed_twice() {
+        let modes = vec![
+            raw(2560, 1080, 32, 50),
+            raw(2560, 1080, 32, 60),
+            raw(1920, 1080, 32, 60),
+        ];
+        assert_eq!(
+            alternate_modes(&modes, &raw(1920, 1080, 32, 60)),
+            vec![option(2560, 1080, 50), option(2560, 1080, 60)]
+        );
+        assert!(alternate_modes(&modes, &raw(2560, 1080, 32, 60)).is_empty());
+    }
+
+    #[test]
+    fn fifty_hz_prefers_the_current_color_depth() {
+        let modes = vec![
+            raw(1920, 1080, 16, 50),
+            raw(1280, 720, 32, 50),
+            raw(1920, 1080, 32, 60),
+        ];
+        assert_eq!(
+            alternate_modes(&modes, &raw(1920, 1080, 32, 60)),
+            vec![option(1280, 720, 50)]
+        );
+    }
 
     #[test]
     fn lists_attached_displays() {
         let displays = enumerate().expect("枚举显示器");
         for display in &displays {
             eprintln!(
-                "{} primary={} {}x{} {}Hz rates={:?}",
+                "{} primary={} {}x{} {}Hz rates={:?} alt={:?}",
                 display.device_name,
                 display.primary,
                 display.width,
                 display.height,
                 display.current_hz,
-                display.rates
+                display.rates,
+                display
+                    .alt
+                    .iter()
+                    .map(|mode| format!("{}x{}@{}", mode.width, mode.height, mode.hz))
+                    .collect::<Vec<_>>()
             );
         }
         assert!(!displays.is_empty());
@@ -306,17 +558,26 @@ mod tests {
         let displays = enumerate().expect("枚举显示器");
         for display in &displays {
             for hz in &display.rates {
-                let prepared = super::prepare_mode(&display.device_name, *hz)
-                    .unwrap_or_else(|err| panic!("{} {hz} Hz: {err}", display.device_name));
-                let result = super::change_mode(&prepared, super::CDS_TEST);
-                assert_eq!(
-                    result,
-                    super::DISP_CHANGE_SUCCESSFUL,
-                    "{} {hz} Hz 未被驱动接受（{}）",
-                    display.device_name,
-                    super::disp_change_text(result)
-                );
+                assert_driver_accepts(display, display.width, display.height, *hz);
+            }
+            for mode in &display.alt {
+                assert_driver_accepts(display, mode.width, mode.height, mode.hz);
             }
         }
+    }
+
+    fn assert_driver_accepts(display: &super::Display, width: u32, height: u32, hz: u32) {
+        let prepared =
+            super::prepare_mode(&display.device_name, width, height, hz).unwrap_or_else(|err| {
+                panic!("{} {width}x{height} {hz} Hz: {err}", display.device_name)
+            });
+        let result = super::change_mode(&prepared, super::CDS_TEST);
+        assert_eq!(
+            result,
+            super::DISP_CHANGE_SUCCESSFUL,
+            "{} {width}x{height} {hz} Hz 未被驱动接受（{}）",
+            display.device_name,
+            super::disp_change_text(result)
+        );
     }
 }
